@@ -583,6 +583,7 @@ class WanModel(nn.Module):
         cross_attn_norm=True,
         eps=1e-6,
         sac_config: SACConfig = SACConfig(),
+        audio_inject_layers=None,
     ):
         r"""
         Initialize the diffusion model backbone.
@@ -616,6 +617,8 @@ class WanModel(nn.Module):
                 Enable cross-attention normalization
             eps (`float`, *optional*, defaults to 1e-6):
                 Epsilon value for normalization layers
+            audio_inject_layers (`list`, *optional*, defaults to None):
+                List of layer indices to inject audio cross-attention for lip-sync.
         """
 
         super().__init__()
@@ -655,6 +658,20 @@ class WanModel(nn.Module):
         # head
         self.head = Head(dim, out_dim, patch_size, eps)
 
+        # audio injector (optional, for lip-sync)
+        if audio_inject_layers is not None:
+            # Import TurboAudioInjector from wan2pt2 (shared module)
+            from rcm.networks.wan2pt2 import TurboAudioInjector
+            self.audio_injector = TurboAudioInjector(
+                dim=dim,
+                num_heads=num_heads,
+                inject_layers=audio_inject_layers,
+                audio_emb_dim=1536,
+                eps=eps,
+            )
+        else:
+            self.audio_injector = None
+
         # buffers (don't use register_buffer otherwise dtype will be changed in to())
         assert (dim % num_heads) == 0 and (dim // num_heads) % 2 == 0
 
@@ -677,6 +694,7 @@ class WanModel(nn.Module):
         crossattn_emb,
         frame_cond_crossattn_emb_B_L_D=None,
         y_B_C_T_H_W=None,
+        audio_emb=None,
         **kwargs,
     ):
         r"""
@@ -693,6 +711,9 @@ class WanModel(nn.Module):
                 CLIP image features for image-to-video mode or first-last-frame-to-video mode
             y_B_C_T_H_W (Tensor, *optional*):
                 Conditional video inputs for image-to-video mode, shape [B, C_in, T, H, W]
+            audio_emb (Tensor, *optional*):
+                Audio embeddings for lip-sync, shape [B, T*16, 1536]
+                Only used if audio_injector is enabled
 
         Returns:
             Tensor:
@@ -701,6 +722,8 @@ class WanModel(nn.Module):
 
         assert timesteps_B_T.shape[1] == 1
         t_B = timesteps_B_T[:, 0]
+        # 安全地提取 audio_emb（如果从 kwargs 传入）
+        audio_emb = kwargs.pop("audio_emb", audio_emb)
         del kwargs
         if self.model_type == "i2v" or self.model_type == "flf2v":
             assert frame_cond_crossattn_emb_B_L_D is not None and y_B_C_T_H_W is not None
@@ -752,6 +775,9 @@ class WanModel(nn.Module):
 
         for block_idx, block in enumerate(self.blocks):
             x_B_L_D = block(x_B_L_D, **kwargs)
+            # audio injection (在 block 后，外挂式)
+            if self.audio_injector is not None and audio_emb is not None:
+                x_B_L_D = self.audio_injector(x_B_L_D, block_idx, audio_emb)
 
         # head
         x_B_L_D = self.head(x_B_L_D, e_B_D)

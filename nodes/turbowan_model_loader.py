@@ -64,6 +64,14 @@ class TurboWanModelLoader:
                     "step": 0.01,
                     "tooltip": "Top-k ratio for sparse attention"
                 }),
+                "enable_audio": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Enable audio cross-attention for lip-sync (requires audio weights)"
+                }),
+                "audio_inject_layers": ("STRING", {
+                    "default": "0,4,8,12,16,20,24,27",
+                    "tooltip": "Comma-separated layer indices for audio injection (e.g., '0,4,8,12,16,20,24,27')"
+                }),
                 # IMPORTANT: Keep this LAST for workflow backward-compat. ComfyUI serializes
                 # widget values positionally; inserting a new widget earlier breaks old graphs.
                 "offload_mode": (["comfy_native", "layerwise_gpu", "cpu_only"], {
@@ -80,7 +88,7 @@ class TurboWanModelLoader:
 
     # NOTE: default must match INPUT_TYPES default for backwards-compatible workflows
     # that don't provide `offload_mode` in `widgets_values`.
-    def load_model(self, model_name, attention_type="sla", sla_topk=0.1, offload_mode="comfy_native"):
+    def load_model(self, model_name, attention_type="sla", sla_topk=0.1, enable_audio=False, audio_inject_layers="0,4,8,12,16,20,24,27", offload_mode="comfy_native"):
         """
         Create a lazy loader for TurboDiffusion quantized model.
 
@@ -91,6 +99,8 @@ class TurboWanModelLoader:
             model_name: Model filename from diffusion_models/
             attention_type: Type of attention (sagesla, sla, original)
             sla_topk: Top-k ratio for sparse attention
+            enable_audio: Enable audio cross-attention for lip-sync
+            audio_inject_layers: Comma-separated layer indices for audio injection
 
         Returns:
             Tuple containing lazy model loader
@@ -105,12 +115,23 @@ class TurboWanModelLoader:
 
         model_path = Path(folder_paths.get_full_path_or_raise("diffusion_models", model_name))
 
+        # Parse audio_inject_layers
+        if enable_audio:
+            try:
+                audio_layers = [int(x.strip()) for x in audio_inject_layers.split(',')]
+            except ValueError:
+                audio_layers = [0, 4, 8, 12, 16, 20, 24, 27]
+        else:
+            audio_layers = None
+
         # Use timed logger for all output
         logger = TimedLogger("ModelLoader")
         logger.section(f"Preparing Lazy Model Loader")
         logger.log(f"Model: {model_name}")
         logger.log(f"Path: {model_path}")
         logger.log(f"Attention: {attention_type}, Top-k: {sla_topk}")
+        if enable_audio:
+            logger.log(f"Audio injection enabled at layers: {audio_layers}")
         logger.log(f"✓ Lazy loader created (model will load on first use)")
         print(f"{'='*60}\n")
 
@@ -123,6 +144,7 @@ class TurboWanModelLoader:
                 self.offload_mode = offload_mode
                 self.quant_linear = True  # Models are quantized
                 self.default_norm = False
+                self.audio_inject_layers = audio_layers  # 添加 audio_inject_layers
 
         args = Args()
 
@@ -164,7 +186,7 @@ class TurboWanModelLoader:
 
             # Create model with meta device first (no memory allocation)
             with torch.device("meta"):
-                model_arch = select_model(args.model)
+                model_arch = select_model(args.model, audio_inject_layers=getattr(args, 'audio_inject_layers', None))
 
             # Apply attention modifications BEFORE loading state dict
             if args.attention_type in ['sla', 'sagesla']:

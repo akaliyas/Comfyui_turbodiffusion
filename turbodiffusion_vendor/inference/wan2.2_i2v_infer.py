@@ -15,6 +15,8 @@
 
 import argparse
 import math
+import sys
+from pathlib import Path
 
 import torch
 from einops import rearrange, repeat
@@ -31,6 +33,23 @@ from rcm.utils.umt5 import clear_umt5_memory, get_umt5_embedding
 from rcm.tokenizers.wan2pt1 import Wan2pt1VAEInterface
 
 from modify_model import tensor_kwargs, create_model
+
+# 口型：可选注入 condition["audio_emb"]（来自 Comfyui_turbodiffusion 口型扩展，plan §4）
+def _get_condition_with_audio(condition, audio_emb):
+    try:
+        _pkg_root = Path(__file__).resolve().parents[2]
+        if _pkg_root.name == "Comfyui_turbodiffusion":
+            _parent = str(_pkg_root.parent)
+            if _parent not in sys.path:
+                sys.path.insert(0, _parent)
+        from Comfyui_turbodiffusion.utils.audio_conditioning import get_condition_with_audio
+        return get_condition_with_audio(condition, audio_emb)
+    except Exception:
+        if audio_emb is not None:
+            out = dict(condition)
+            out["audio_emb"] = audio_emb
+            return out
+        return condition
 
 torch._dynamo.config.suppress_errors = True
 
@@ -59,11 +78,26 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--sla_topk", type=float, default=0.1, help="Top-k ratio for SLA/SageSLA attention")
     parser.add_argument("--quant_linear", action="store_true", help="Whether to replace Linear layers with quantized versions")
     parser.add_argument("--default_norm", action="store_true", help="Whether to replace LayerNorm/RMSNorm layers with faster versions")
+    parser.add_argument("--audio_emb_path", type=str, default=None, help="Optional path to audio_emb tensor (.pt/.pth) for lip-sync; shape [1, L_audio, D] or [B, L_audio, D]")
+    parser.add_argument("--audio_inject_layers", type=str, default=None, help="Comma-separated layer indices for audio injection (e.g., '0,4,8,12,16,20,24,27'). Required for lip-sync when audio_emb_path is provided.")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_arguments()
+
+    # Parse audio_inject_layers if provided
+    if args.audio_inject_layers:
+        try:
+            audio_layers = [int(x.strip()) for x in args.audio_inject_layers.split(',')]
+        except ValueError:
+            audio_layers = [0, 4, 8, 12, 16, 20, 24, 27]
+            log.warning(f"Invalid audio_inject_layers format, using default: {audio_layers}")
+    else:
+        audio_layers = None
+
+    # Add audio_layers to args for create_model
+    args.audio_inject_layers = audio_layers
 
     log.info(f"Computing embedding for prompt: {args.prompt}")
     text_emb = get_umt5_embedding(checkpoint_path=args.text_encoder_path, prompts=args.prompt).to(**tensor_kwargs)
@@ -134,6 +168,17 @@ if __name__ == "__main__":
     log.info(f"Generating with prompt: {args.prompt}")
     condition = {"crossattn_emb": repeat(text_emb.to(**tensor_kwargs), "b l d -> (k b) l d", k=args.num_samples), "y_B_C_T_H_W": y}
 
+    audio_emb = None
+    if getattr(args, "audio_emb_path", None):
+        audio_emb = torch.load(args.audio_emb_path, map_location=tensor_kwargs["device"], weights_only=True)
+        if isinstance(audio_emb, dict) and "audio_emb" in audio_emb:
+            audio_emb = audio_emb["audio_emb"]
+        if audio_emb.dim() == 2:
+            audio_emb = audio_emb.unsqueeze(0)
+        if audio_emb.shape[0] != args.num_samples:
+            audio_emb = repeat(audio_emb, "1 l d -> (k 1) l d", k=args.num_samples)
+        condition = _get_condition_with_audio(condition, audio_emb.to(**tensor_kwargs))
+
     to_show = []
 
     state_shape = [tokenizer.latent_ch, lat_t, lat_h, lat_w]
@@ -175,9 +220,17 @@ if __name__ == "__main__":
             switched = True
             log.info("Switched to low noise model.")
         with torch.no_grad():
-            v_pred = net(x_B_C_T_H_W=x.to(**tensor_kwargs), timesteps_B_T=(t_cur.float() * ones * 1000).to(**tensor_kwargs), **condition).to(
-                torch.float64
-            )
+            # audio_emb 需要作为独立参数传递（不在 **condition 中）
+            audio_emb = condition.pop("audio_emb", None)
+            v_pred = net(
+                x_B_C_T_H_W=x.to(**tensor_kwargs),
+                timesteps_B_T=(t_cur.float() * ones * 1000).to(**tensor_kwargs),
+                audio_emb=audio_emb,
+                **condition
+            ).to(torch.float64)
+            # 恢复 audio_emb 到 condition（用于下一次迭代）
+            if audio_emb is not None:
+                condition["audio_emb"] = audio_emb
             if args.ode:
                 x = x - (t_cur - t_next) * v_pred
             else:

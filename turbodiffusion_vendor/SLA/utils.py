@@ -36,8 +36,10 @@ def compress_kernel(
     x = tl.load(X + x_offset + offs_l[:, None] * D + offs_d[None, :], mask=offs_l[:, None] < L)
 
     nx = min(BLOCK_L, L - idx_l * BLOCK_L)
-    x_mean = tl.sum(x, axis=0, dtype=tl.float32) / nx
-    tl.store(XM + xm_offset + idx_l * D + offs_d, x_mean.to(XM.dtype.element_ty))
+    # Fix: newer Triton versions don't support dtype parameter in tl.sum()
+    # Convert to float32 first, then sum, then divide
+    x_mean = (tl.sum(x.to(tl.float32), axis=0) / nx).to(XM.dtype.element_ty)
+    tl.store(XM + xm_offset + idx_l * D + offs_d, x_mean)
 
 
 def mean_pool(x, BLK):

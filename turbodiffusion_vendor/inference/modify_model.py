@@ -68,7 +68,15 @@ def replace_linear_norm(
 
 tensor_kwargs = {"device": "cuda", "dtype": torch.bfloat16}
 
-def select_model(model_name: str) -> torch.nn.Module:
+def select_model(model_name: str, audio_inject_layers=None) -> torch.nn.Module:
+    """
+    Select and create a Wan model architecture.
+
+    Args:
+        model_name: Model name (e.g., "Wan2.2-A14B")
+        audio_inject_layers: Optional list of layer indices for audio injection (e.g., [0, 4, 8, 12, 16, 20, 24, 27])
+                          If None, audio injection is disabled.
+    """
     if model_name == "Wan2.1-1.3B":
         return WanModel2pt1(
             dim=1536,
@@ -81,6 +89,7 @@ def select_model(model_name: str) -> torch.nn.Module:
             num_layers=30,
             out_dim=16,
             text_len=512,
+            audio_inject_layers=audio_inject_layers,
         )
     elif model_name == "Wan2.1-14B":
         return WanModel2pt1(
@@ -94,6 +103,7 @@ def select_model(model_name: str) -> torch.nn.Module:
             num_layers=40,
             out_dim=16,
             text_len=512,
+            audio_inject_layers=audio_inject_layers,
         )
     elif model_name == "Wan2.2-A14B":
         return WanModel2pt2(
@@ -107,6 +117,7 @@ def select_model(model_name: str) -> torch.nn.Module:
             num_layers=40,
             out_dim=16,
             text_len=512,
+            audio_inject_layers=audio_inject_layers,
         )
     else:
         raise ValueError(f"Unknown model name: {model_name}")
@@ -114,7 +125,7 @@ def select_model(model_name: str) -> torch.nn.Module:
 
 def create_model(dit_path: str, args: argparse.Namespace) -> torch.nn.Module:
     with torch.device("meta"):
-        net = select_model(args.model)
+        net = select_model(args.model, audio_inject_layers=getattr(args, 'audio_inject_layers', None))
 
     state_dict = load_state_dict(dit_path)
     if args.attention_type in ['sla', 'sagesla']:

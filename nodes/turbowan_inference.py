@@ -105,6 +105,11 @@ class TurboDiffusionI2VSampler:
                     "step": 16,
                     "tooltip": "Custom height (only used when resolution is 'custom')"
                 }),
+            },
+            "optional": {
+                "multitalk_embeds": ("MULTITALK_EMBEDS", {
+                    "tooltip": "Audio embeddings for lip-sync (from Multitalk or audio conditioning node)"
+                }),
             }
         }
 
@@ -130,10 +135,15 @@ class TurboDiffusionI2VSampler:
         seed,
         use_ode,
         width,
-        height
+        height,
+        multitalk_embeds=None,
     ) -> Tuple[torch.Tensor]:
         """
         Run complete TurboDiffusion I2V inference.
+
+        Args:
+            multitalk_embeds: Optional audio embeddings for lip-sync
+                             Can be dict with 'raw'/'multitalk' keys, or tensor [B, T, C]
 
         Returns:
             Tuple containing generated video frames as IMAGE tensor
@@ -319,10 +329,107 @@ class TurboDiffusionI2VSampler:
             "y_B_C_T_H_W": y
         }
 
+        # Process audio embeddings for lip-sync (if provided)
+        audio_emb = None
+        if multitalk_embeds is not None:
+            logger.log("Processing audio embeddings for lip-sync...")
+
+            # Import audio processing utilities
+            try:
+                from ..utils.audio_conditioning import (
+                    align_audio_to_video_frames,
+                    get_audio_embed_bucket_fps_turbo,
+                )
+                from ..utils.audio_conditioning import TurboAudioProj
+            except ImportError:
+                logger.log("Warning: audio_conditioning utilities not available, skipping audio processing")
+                multitalk_embeds = None
+
+        if multitalk_embeds is not None:
+            # Extract raw embeds: 与 audio_conditioning.build_audio_emb_for_condition 键一致
+            if isinstance(multitalk_embeds, dict):
+                raw_embeds = (
+                    multitalk_embeds.get("audio_embed")
+                    or multitalk_embeds.get("encoded_audio_all_layers")
+                    or multitalk_embeds.get("multitalk")
+                    or multitalk_embeds.get("raw")
+                )
+                if isinstance(raw_embeds, (list, tuple)):
+                    raw_embeds = torch.cat([e if isinstance(e, torch.Tensor) else torch.tensor(e) for e in raw_embeds], dim=0)
+            else:
+                raw_embeds = multitalk_embeds
+            if isinstance(raw_embeds, torch.Tensor):
+                if raw_embeds.dim() == 2:
+                    raw_embeds = raw_embeds.unsqueeze(0)
+                # 首版单说话人：多层 [L, T, C] 取第一层 -> [1, T, C]
+                elif raw_embeds.dim() == 3 and raw_embeds.shape[0] > 1:
+                    raw_embeds = raw_embeds[0:1]
+
+            if raw_embeds is not None and isinstance(raw_embeds, torch.Tensor):
+                # 时轴对齐：与 plan §2 一致，video_rate/target_fps/input_fps
+                target_frames = num_frames
+                video_rate = 30
+                target_fps = 16
+                input_fps = 50.0  # Wav2Vec 常见
+                source = "multitalk"  # 来自 209 时视为已对齐，仅截断/pad
+
+                aligned_audio = align_audio_to_video_frames(
+                    raw_embeds,
+                    num_frames=target_frames,
+                    video_rate=video_rate,
+                    target_fps=target_fps,
+                    input_fps=input_fps,
+                    source=source,
+                )
+                # aligned_audio: [B, target_frames, C_raw]
+
+                # 解包 LazyLoader / ComfyNativeOffload / ModelPatcher 以检测 audio_injector
+                def _inner_wan_model(m):
+                    if m is None:
+                        return None
+                    if hasattr(m, "_model"):
+                        return _inner_wan_model(getattr(m, "_model"))
+                    if hasattr(m, "patcher"):
+                        p = getattr(m, "patcher")
+                        if hasattr(p, "model"):
+                            return _inner_wan_model(getattr(p, "model"))
+                        if callable(getattr(p, "patch_model", None)):
+                            return _inner_wan_model(p.patch_model())
+                    return m
+
+                inner = _inner_wan_model(high_noise_model)
+                has_audio_injector = (
+                    inner is not None
+                    and getattr(inner, "audio_injector", None) is not None
+                )
+
+                if has_audio_injector:
+                    C_raw = aligned_audio.shape[-1]
+                    audio_proj = TurboAudioProj(
+                        input_dim=C_raw,
+                        intermediate_dim=512,
+                        output_dim=1536,
+                        context_tokens=16,
+                    )
+                    audio_proj = audio_proj.to(device=device, dtype=dtype)
+                    aligned_audio = aligned_audio.to(device=device, dtype=dtype)
+
+                    with torch.no_grad():
+                        audio_emb = audio_proj(aligned_audio)
+
+                    logger.log(f"Audio embeddings prepared: shape {audio_emb.shape}")
+                else:
+                    logger.log("Model not loaded with audio injection enabled, skipping audio processing")
+
         # 6. Initialize noise
         logger.log(f"Initializing noise with seed {seed}...")
         generator = torch.Generator(device=device)
         generator.manual_seed(seed)
+
+        # Add audio_emb to condition if available
+        if audio_emb is not None:
+            condition["audio_emb"] = audio_emb
+            logger.log(f"Audio embeddings added to condition: {audio_emb.shape}")
 
         state_shape = [tokenizer.latent_ch, lat_t, lat_h, lat_w]
         init_noise = torch.randn(
@@ -484,11 +591,336 @@ class TurboDiffusionI2VSampler:
         return (decoded_frames.cpu(),)
 
 
+class TurboDiffusionI2VDigitalHuman:
+    """
+    Simplified TurboDiffusion I2V Digital Human node with audio-driven lip-sync.
+
+    This is a convenience wrapper around TurboDiffusionI2VSampler that:
+    - Automatically enables audio injection in the model loader
+    - Provides sensible defaults for digital human generation
+    - Simplifies the workflow for lip-sync video generation
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "TurboDiffusion model (MUST be loaded with enable_audio=True)"}),
+                "conditioning": ("CONDITIONING", {"tooltip": "Text conditioning from CLIPTextEncode"}),
+                "vae": ("VAE", {"tooltip": "Wan2.1 VAE from VAELoader"}),
+                "image": ("IMAGE", {"tooltip": "Starting image (character portrait) for I2V generation"}),
+                "audio_emb": ("TURBO_AUDIO_EMB", {
+                    "tooltip": "Audio embeddings from TurboAudioConditioning node for lip-sync"
+                }),
+                "num_frames": ("INT", {
+                    "default": 81,
+                    "min": 9,
+                    "max": 241,
+                    "step": 8,
+                    "tooltip": "Number of frames to generate (8n+1, should match audio_emb.num_frames)"
+                }),
+                "num_steps": ([1, 2, 3, 4], {
+                    "default": 4,
+                    "tooltip": "Sampling steps (1-4 for distilled model)"
+                }),
+                "resolution": (["480", "720", "720p", "custom"], {
+                    "default": "480",
+                    "tooltip": "Base resolution"
+                }),
+                "aspect_ratio": (["16:9", "9:16", "4:3", "3:4", "1:1"], {
+                    "default": "1:1",
+                    "tooltip": "Aspect ratio (1:1 recommended for portraits)"
+                }),
+                "seed": ("INT", {
+                    "default": 0,
+                    "min": 0,
+                    "max": 0xffffffffffffffff,
+                    "tooltip": "Random seed"
+                }),
+                "use_ode": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Use ODE sampling (sharper but less robust)"
+                }),
+            },
+            "optional": {
+                "width": ("INT", {
+                    "default": 480,
+                    "min": 64,
+                    "max": 2048,
+                    "step": 16,
+                    "tooltip": "Custom width (when resolution='custom')"
+                }),
+                "height": ("INT", {
+                    "default": 480,
+                    "min": 64,
+                    "max": 2048,
+                    "step": 16,
+                    "tooltip": "Custom height (when resolution='custom')"
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("frames",)
+    FUNCTION = "generate"
+    CATEGORY = "video/turbodiffusion"
+    DESCRIPTION = "Digital human generation with audio-driven lip-sync (requires model loaded with enable_audio=True)"
+
+    def generate(
+        self,
+        model,
+        conditioning,
+        vae,
+        image,
+        audio_emb,
+        num_frames,
+        num_steps,
+        resolution,
+        aspect_ratio,
+        seed,
+        use_ode,
+        width=480,
+        height=480,
+    ) -> Tuple[torch.Tensor]:
+        """
+        Run digital human inference with audio-driven lip-sync.
+
+        This is a simplified wrapper that uses a single model (high_noise)
+        with fixed boundary=1.0 (no model switching) for faster generation.
+
+        Args:
+            model: TurboDiffusion model loaded with enable_audio=True
+            audio_emb: Audio embeddings from TurboAudioConditioning [B, T*16, 1536]
+
+        Returns:
+            Tuple containing generated video frames as IMAGE tensor
+        """
+        if not TURBODIFFUSION_AVAILABLE:
+            raise RuntimeError("TurboDiffusion modules not available!")
+
+        if audio_emb is None:
+            raise ValueError(
+                "audio_emb is required for digital human generation. "
+                "Please use TurboAudioConditioning node to generate audio embeddings from multitalk_embeds."
+            )
+
+        device = comfy.model_management.get_torch_device()
+        dtype = torch.bfloat16
+
+        logger = TimedLogger("DigitalHuman")
+        logger.section("TurboDiffusion Digital Human")
+        logger.log(f"Device: {device}")
+        logger.log(f"Audio embeddings: {audio_emb.shape if hasattr(audio_emb, 'shape') else 'N/A'}")
+
+        # Verify model has audio_injector
+        def _inner_wan_model(m):
+            if m is None:
+                return None
+            if hasattr(m, "_model"):
+                return _inner_wan_model(getattr(m, "_model"))
+            if hasattr(m, "patcher"):
+                p = getattr(m, "patcher")
+                if hasattr(p, "model"):
+                    return _inner_wan_model(getattr(p, "model"))
+                if callable(getattr(p, "patch_model", None)):
+                    return _inner_wan_model(p.patch_model())
+            return m
+
+        inner = _inner_wan_model(model)
+        has_audio_injector = (
+            inner is not None
+            and getattr(inner, "audio_injector", None) is not None
+        )
+
+        if not has_audio_injector:
+            raise ValueError(
+                "Model was not loaded with audio injection enabled! "
+                "Please reload the model using TurboWanModelLoader with enable_audio=True."
+            )
+
+        logger.log("✓ Model has audio_injector")
+
+        # Handle custom resolution
+        if resolution == "custom":
+            w = int(round(width / 16)) * 16
+            h = int(round(height / 16)) * 16
+        else:
+            w, h = VIDEO_RES_SIZE_INFO[resolution][aspect_ratio]
+
+        logger.log(f"Frames: {num_frames}, Steps: {num_steps}, Resolution: {w}x{h}")
+
+        # Extract text embedding
+        text_emb = conditioning[0][0]
+        if isinstance(text_emb, dict):
+            if "crossattn_emb" in text_emb:
+                text_emb = text_emb["crossattn_emb"]
+            elif "pooled_output" in text_emb:
+                text_emb = text_emb["pooled_output"]
+            else:
+                for key, val in text_emb.items():
+                    if isinstance(val, torch.Tensor):
+                        text_emb = val
+                        break
+
+        text_emb_cpu = text_emb.cpu() if text_emb.device.type == "cuda" else text_emb
+        tokenizer = vae
+
+        # Preprocess image
+        logger.log("Preprocessing input image...")
+        image_np = (image[0].cpu().numpy() * 255).astype(np.uint8)
+        input_image = Image.fromarray(image_np)
+
+        lat_h = h // tokenizer.spatial_compression_factor
+        lat_w = w // tokenizer.spatial_compression_factor
+        lat_t = tokenizer.get_latent_num_frames(num_frames)
+
+        try:
+            resample = Image.Resampling.LANCZOS
+        except AttributeError:
+            resample = Image.LANCZOS
+        input_image = ImageOps.fit(input_image, (w, h), method=resample, centering=(0.5, 0.5))
+
+        image_transforms = T.Compose([
+            T.ToImage(),
+            T.ToDtype(torch.float32, scale=True),
+            T.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+        ])
+        image_tensor = image_transforms(input_image).unsqueeze(0).to(device=device, dtype=torch.float32)
+
+        # Encode image
+        logger.log("Encoding image with VAE...")
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+        torch.cuda.empty_cache()
+
+        with torch.no_grad():
+            zeros_cpu = torch.zeros(1, 3, num_frames - 1, h, w, dtype=torch.float32)
+            frames_to_encode = torch.cat([
+                image_tensor.cpu().unsqueeze(2),
+                zeros_cpu
+            ], dim=2)
+
+            del zeros_cpu
+            del image_tensor
+
+            encoded_latents = tokenizer.encode(frames_to_encode)
+
+        del frames_to_encode
+        torch.cuda.empty_cache()
+        encoded_latents = encoded_latents.to(device=device, dtype=dtype)
+
+        logger.log("VAE encoding complete")
+
+        # Prepare conditioning
+        logger.log("Preparing conditioning...")
+        msk = torch.zeros(1, 4, lat_t, lat_h, lat_w, device=device, dtype=dtype)
+        msk[:, :, 0, :, :] = 1.0
+
+        y = torch.cat([msk, encoded_latents], dim=1)
+
+        del msk
+        del encoded_latents
+        torch.cuda.empty_cache()
+
+        text_emb = text_emb_cpu.to(device=device, dtype=dtype)
+        del text_emb_cpu
+
+        condition = {
+            "crossattn_emb": text_emb,
+            "y_B_C_T_H_W": y,
+            "audio_emb": audio_emb.to(device=device, dtype=dtype) if audio_emb is not None else None
+        }
+
+        logger.log(f"Conditioning prepared with audio_emb: {condition['audio_emb'].shape if condition['audio_emb'] is not None else 'None'}")
+
+        # Initialize noise
+        logger.log(f"Initializing noise with seed {seed}...")
+        generator = torch.Generator(device=device)
+        generator.manual_seed(seed)
+
+        state_shape = [tokenizer.latent_ch, lat_t, lat_h, lat_w]
+        init_noise = torch.randn(
+            1, *state_shape,
+            dtype=torch.float32,
+            device=device,
+            generator=generator
+        )
+
+        # Run simplified single-model sampling (boundary=1.0 means no switching)
+        logger.log("Running rCM sampling...")
+
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+        torch.cuda.empty_cache()
+
+        model.to(device)
+
+        # Sampling with fixed boundary=1.0 (single model mode)
+        mid_t = [1.5, 1.4, 1.0][: num_steps - 1]
+        t_steps = torch.tensor(
+            [200, *mid_t, 0],  # Simplified: use sigma_max=200 directly
+            dtype=torch.float64,
+            device=device,
+        )
+
+        # Convert to RectifiedFlow
+        t_steps = torch.sin(t_steps) / (torch.cos(t_steps) + torch.sin(t_steps))
+
+        x = init_noise.to(torch.float64) * t_steps[0]
+        ones = torch.ones(x.size(0), 1, device=x.device, dtype=x.dtype)
+
+        from tqdm import tqdm
+        for i, (t_cur, t_next) in enumerate(tqdm(list(zip(t_steps[:-1], t_steps[1:])), desc="Sampling", total=len(t_steps)-1)):
+            with torch.no_grad():
+                # audio_emb 需要作为独立参数传递
+                audio_emb_single = condition.pop("audio_emb", None)
+                v_pred = model(
+                    x_B_C_T_H_W=x.to(device=device, dtype=dtype),
+                    timesteps_B_T=(t_cur.float() * ones * 1000).to(device=device, dtype=dtype),
+                    audio_emb=audio_emb_single,
+                    **condition
+                ).to(torch.float64)
+                # 恢复 audio_emb
+                if audio_emb_single is not None:
+                    condition["audio_emb"] = audio_emb_single
+
+                if use_ode:
+                    x = x - (t_cur - t_next) * v_pred
+                else:
+                    x = (1 - t_next) * (x - t_cur * v_pred) + t_next * torch.randn(
+                        *x.shape,
+                        dtype=torch.float32,
+                        device=device,
+                        generator=generator,
+                    )
+
+        samples = x.float()
+
+        # Decode
+        logger.log("Decoding latents...")
+        decoded_frames = tokenizer.decode(samples)
+        logger.log("Decoding complete")
+
+        # Format output
+        out_b, out_c, out_t, out_h, out_w = decoded_frames.shape
+        decoded_frames = decoded_frames.reshape(-1, out_h, out_w, out_c)
+        decoded_frames = (decoded_frames + 1.0) / 2.0
+        decoded_frames = decoded_frames.clamp(0, 1)
+
+        logger.log(f"✓ Successfully generated {decoded_frames.shape[0]} frames!")
+        logger.log(f"Total inference time: {logger.elapsed():.2f}s")
+        print(f"{'='*60}\n")
+
+        return (decoded_frames.cpu(),)
+
+
 # Node registration
 NODE_CLASS_MAPPINGS = {
-    "TurboDiffusionI2VSampler": TurboDiffusionI2VSampler
+    "TurboDiffusionI2VSampler": TurboDiffusionI2VSampler,
+    "TurboDiffusionI2VDigitalHuman": TurboDiffusionI2VDigitalHuman,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "TurboDiffusionI2VSampler": "TurboDiffusion I2V Sampler"
+    "TurboDiffusionI2VSampler": "TurboDiffusion I2V Sampler",
+    "TurboDiffusionI2VDigitalHuman": "TurboDiffusion I2V Digital Human",
 }

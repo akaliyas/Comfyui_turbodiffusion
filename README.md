@@ -1,212 +1,212 @@
 # ComfyUI TurboDiffusion I2V
 
-ComfyUI custom node for [TurboDiffusion](https://github.com/thu-ml/TurboDiffusion) Image-to-Video generation with dual-expert sampling and SLA attention optimization.
+基于 [TurboDiffusion](https://github.com/thu-ml/TurboDiffusion) 的 ComfyUI 自定义节点，用于图生视频（Image-to-Video, I2V），支持双专家采样与 SLA 注意力优化。
 
-## Features
+## 功能特性
 
-- ✅ **Complete I2V Pipeline**: Single node handles text encoding, VAE encoding, dual-expert sampling, and decoding
-- ✅ **SLA Attention**: 2-3x faster inference with Sparse Linear Attention optimization
-- ✅ **Quantized Models**: Supports int8 block-wise quantized .pth models
-- ✅ **Dual-Expert Sampling**: Automatic switching between high/low noise models
-- ✅ **Memory Management**: Automatic model loading/offloading for efficient VRAM usage
-- ✅ **Vendored Code**: No external TurboDiffusion installation required
+- ✅ **完整 I2V 流程**：单节点完成文本编码、VAE 编码、双专家采样与解码
+- ✅ **SLA 注意力**：稀疏线性注意力（Sparse Linear Attention）优化，推理约快 2–3 倍
+- ✅ **量化模型**：支持 int8 分块量化 .pth 模型
+- ✅ **双专家采样**：高/低噪声模型自动切换
+- ✅ **显存管理**：自动加载/卸载模型，提高显存利用率
+- ✅ **内嵌代码**：无需单独安装 TurboDiffusion 依赖
 
-## Requirements
+## 环境要求
 
-- **GPU**: NVIDIA RTX 3090/4090 or better (12GB+ VRAM)
-- **Software**: Python >= 3.9, PyTorch >= 2.0, ComfyUI
+- **GPU**：NVIDIA RTX 3090/4090 或更高（12GB+ 显存）
+- **软件**：Python >= 3.9，PyTorch >= 2.0，ComfyUI
 
-## Installation
+## 安装
 
-1. Navigate to ComfyUI custom_nodes directory:
+1. 进入 ComfyUI 的 custom_nodes 目录：
 ```bash
 cd ComfyUI/custom_nodes/
 ```
 
-2. Clone this repository:
+2. 克隆本仓库：
 ```bash
 git clone https://github.com/anveshane/Comfyui_turbodiffusion.git
 ```
-## Dependencies
 
-Please install the required Python dependencies before use:
+## 依赖
+
+使用前请安装以下 Python 依赖：
 
 ```bash
 pip install einops loguru omegaconf pandas
 ```
 
-3. Restart ComfyUI
+3. 重启 ComfyUI
 
-## Required Models
+## 所需模型
 
-Download and place in your ComfyUI models directories:
+下载后放入 ComfyUI 对应模型目录：
 
-### 1. Diffusion Models (`ComfyUI/models/diffusion_models/`)
+### 1. 扩散模型（`ComfyUI/models/diffusion_models/`）
 - `TurboWan2.2-I2V-A14B-high-720P-quant.pth`
 - `TurboWan2.2-I2V-A14B-low-720P-quant.pth`
 
-Download from: [TurboDiffusion Model](https://huggingface.co/TurboDiffusion/TurboWan2.2-I2V-A14B-720P)
+下载地址：[TurboDiffusion Model](https://huggingface.co/TurboDiffusion/TurboWan2.2-I2V-A14B-720P)
 
-### 2. VAE (`ComfyUI/models/vae/`)
-- `wan_2.1_vae.safetensors` (or `.pth`)
+### 2. VAE（`ComfyUI/models/vae/`）
+- `wan_2.1_vae.safetensors`（或 `.pth`）
 
-### 3. Text Encoder (`ComfyUI/models/clip/` or `text_encoders/`)
-- `umt5-xxl_fp8_scaled.safetensors` (or `.pth`)
+### 3. 文本编码器（`ComfyUI/models/clip/` 或 `text_encoders/`）
+- `umt5-xxl_fp8_scaled.safetensors`（或 `.pth`）
 
-## Workflow
+## 工作流
 
-The workflow uses 8 nodes total:
+工作流共使用 8 个节点：
 
-1. **TurboWanModelLoader** → Load high noise model (.pth with SLA attention)
-2. **TurboWanModelLoader** → Load low noise model (.pth with SLA attention)
-3. **CLIPLoader** → Load umT5-xxl text encoder
-4. **CLIPTextEncode** → Create text prompt
-5. **TurboWanVAELoader** → Load Wan2.1 VAE (video VAE with temporal support)
-6. **LoadImage** → Load starting image
-7. **TurboDiffusionI2VSampler** → Complete inference (samples 77 frames in ~60-90s)
-8. **TurboDiffusionSaveVideo** → Save as MP4/GIF/WebM
+1. **TurboWanModelLoader** → 加载高噪声模型（带 SLA 注意力的 .pth）
+2. **TurboWanModelLoader** → 加载低噪声模型（带 SLA 注意力的 .pth）
+3. **CLIPLoader** → 加载 umT5-xxl 文本编码器
+4. **CLIPTextEncode** → 创建文本提示
+5. **TurboWanVAELoader** → 加载 Wan2.1 VAE（支持时序的视频 VAE）
+6. **LoadImage** → 加载起始图
+7. **TurboDiffusionI2VSampler** → 完整推理（约 60–90 秒采样 77 帧）
+8. **TurboDiffusionSaveVideo** → 保存为 MP4/GIF/WebM
 
-See `turbowan_workflow.json` for a complete workflow.
+完整工作流见 `turbowan_workflow.json`。
 
-## Node Reference
+## 节点说明
 
 ### TurboWanModelLoader
-Loads quantized .pth TurboDiffusion models with SLA attention optimization.
+加载带 SLA 注意力优化的量化 .pth TurboDiffusion 模型。
 
-**Inputs**:
-- `model_name`: Model file from diffusion_models/
-- `attention_type`: "sla" (recommended), "sagesla" (requires SpargeAttn), or "original"
-- `sla_topk`: Top-k ratio for sparse attention (0.1 default)
+**输入**：
+- `model_name`：来自 diffusion_models/ 的模型文件
+- `attention_type`：`"sla"`（推荐）、`"sagesla"`（需 SpargeAttn）或 `"original"`
+- `sla_topk`：稀疏注意力的 top-k 比例（默认 0.1）
 
-**Outputs**:
-- `MODEL`: Loaded TurboDiffusion model
+**输出**：
+- `MODEL`：已加载的 TurboDiffusion 模型
 
 ### TurboWanVAELoader
-Loads Wan2.1 VAE with video encoding/decoding support.
+加载支持视频编解码的 Wan2.1 VAE。
 
-**Inputs**:
-- `vae_name`: VAE file from models/vae/ folder
+**输入**：
+- `vae_name`：来自 models/vae/ 的 VAE 文件
 
-**Outputs**:
-- `VAE`: Wan2pt1VAEInterface object with temporal support
+**输出**：
+- `VAE`：带时序支持的 Wan2pt1VAEInterface 对象
 
-**Note**: This is NOT the same as ComfyUI's standard VAELoader. The Wan VAE handles video frames (B, C, T, H, W) with temporal compression, while standard VAEs only handle images (B, C, H, W).
+**说明**：与 ComfyUI 标准 VAELoader 不同。Wan VAE 处理视频帧 (B, C, T, H, W) 并有时序压缩，标准 VAE 仅处理图像 (B, C, H, W)。
 
 ### TurboDiffusionI2VSampler
-Complete I2V inference with dual-expert sampling.
+双专家采样的完整 I2V 推理。
 
-**Inputs**:
-- `high_noise_model`: High noise expert from TurboWanModelLoader
-- `low_noise_model`: Low noise expert from TurboWanModelLoader
-- `conditioning`: Text conditioning from CLIPTextEncode
-- `vae`: VAE from VAELoader
-- `image`: Starting image
-- `num_frames`: Frames to generate (must be 8n+1, e.g., 49, 77, 121)
-- `num_steps`: Sampling steps (1-4, recommended: 4)
-- `resolution`: "480", "480p", "512", "720", "720p" (see note below)
-- `aspect_ratio`: 16:9, 9:16, 4:3, 3:4, 1:1
-- `boundary`: Timestep for model switching (0.9 recommended)
-- `sigma_max`: Initial sigma for rCM (200 recommended)
-- `seed`: Random seed
-- `use_ode`: ODE vs SDE sampling (false = SDE recommended)
+**输入**：
+- `high_noise_model`：来自 TurboWanModelLoader 的高噪声专家
+- `low_noise_model`：来自 TurboWanModelLoader 的低噪声专家
+- `conditioning`：来自 CLIPTextEncode 的文本条件
+- `vae`：来自 VAELoader 的 VAE
+- `image`：起始图
+- `num_frames`：生成帧数（须为 8n+1，如 49、77、121）
+- `num_steps`：采样步数（1–4，推荐 4）
+- `resolution`：`"480"`、`"480p"`、`"512"`、`"720"`、`"720p"`（见下方说明）
+- `aspect_ratio`：16:9、9:16、4:3、3:4、1:1
+- `boundary`：模型切换时间步（推荐 0.9）
+- `sigma_max`：rCM 初始 sigma（推荐 200）
+- `seed`：随机种子
+- `use_ode`：ODE 与 SDE 采样（false = 推荐 SDE）
 
-**Outputs**:
-- `frames`: Generated video frames (B*T, H, W, C)
+**输出**：
+- `frames`：生成的视频帧 (B*T, H, W, C)
 
-**Resolution Note**:
-- `"480"`: 480×480 (1:1), 640×480 (4:3), etc. - **Lower VRAM**
-- `"480p"`: 640×640 (1:1), 832×480 (16:9), etc. - Higher VRAM
-- For low VRAM (8-12GB): Use `"480"` with 49 frames
-- For medium VRAM (16GB): Use `"480p"` with 77 frames or `"720p"` with 49 frames
-- For high VRAM (24GB+): Use `"720p"` with 77+ frames
+**分辨率说明**：
+- `"480"`：480×480（1:1）、640×480（4:3）等 —— **显存更低**
+- `"480p"`：640×640（1:1）、832×480（16:9）等 —— 显存更高
+- 低显存（8–12GB）：用 `"480"` + 49 帧
+- 中显存（16GB）：用 `"480p"` + 77 帧或 `"720p"` + 49 帧
+- 高显存（24GB+）：用 `"720p"` + 77 帧及以上
 
-**How it works**:
-1. Extracts text embedding from conditioning
-2. Encodes start image with VAE
-3. Creates conditioning dict with mask and encoded latents
-4. Initializes noise with seed
-5. Loads high_noise_model → samples steps 0 to boundary → offloads
-6. Loads low_noise_model → samples steps boundary to num_steps → offloads
-7. Decodes final latents with VAE
-8. Returns frames in ComfyUI IMAGE format
+**工作流程**：
+1. 从 conditioning 提取文本嵌入
+2. 用 VAE 编码起始图
+3. 构建带 mask 与编码潜变量的 conditioning 字典
+4. 用 seed 初始化噪声
+5. 加载 high_noise_model → 采样 0 到 boundary 步 → 卸载
+6. 加载 low_noise_model → 采样 boundary 到 num_steps 步 → 卸载
+7. 用 VAE 解码最终潜变量
+8. 以 ComfyUI IMAGE 格式返回帧
 
 ### TurboDiffusionSaveVideo
-Saves frame sequence as video file.
+将帧序列保存为视频文件。
 
-**Inputs**:
-- `frames`: Video frames from sampler
-- `filename_prefix`: Output filename prefix
-- `fps`: Frames per second (24 default)
-- `format`: "mp4", "gif", or "webm"
-- `quality`: Compression quality (8 default)
-- `loop`: Whether to loop (for GIF)
+**输入**：
+- `frames`：采样器输出的视频帧
+- `filename_prefix`：输出文件名前缀
+- `fps`：帧率（默认 24）
+- `format`：`"mp4"`、`"gif"` 或 `"webm"`
+- `quality`：压缩质量（默认 8）
+- `loop`：是否循环（用于 GIF）
 
-## Performance
+## 性能
 
-With SLA attention on RTX 3090:
-- 720p, 77 frames, 4 steps: ~60-90 seconds
-- 2-3x faster than original attention
-- ~12-15GB VRAM usage with automatic offloading
+在 RTX 3090 上使用 SLA 注意力时：
+- 720p、77 帧、4 步：约 60–90 秒
+- 比原始注意力快约 2–3 倍
+- 自动卸载下约 12–15GB 显存
 
-## Technical Details
+## 技术细节
 
-### Architecture
-- **Models**: TurboDiffusion Wan2.2-A14B (i2v, 14B parameters)
-- **Quantization**: Block-wise int8 with automatic dequantization
-- **Attention**: SLA (Sparse Linear Attention) for 2-3x speedup
-- **Sampling**: rCM (Rectified Consistency Model) with dual-expert switching
-- **VAE**: Wan2.1 VAE (16 channel latents)
-- **Text Encoder**: umT5-xxl
+### 架构
+- **模型**：TurboDiffusion Wan2.2-A14B（I2V，14B 参数）
+- **量化**：分块 int8，自动反量化
+- **注意力**：SLA（Sparse Linear Attention）带来约 2–3 倍加速
+- **采样**：rCM（Rectified Consistency Model）双专家切换
+- **VAE**：Wan2.1 VAE（16 通道潜变量）
+- **文本编码器**：umT5-xxl
 
-### Dual-Expert Sampling
-1. **High Noise Model** (steps 0 → boundary): Generates coarse motion and structure
-2. **Low Noise Model** (steps boundary → num_steps): Refines details and quality
-3. **Boundary** (default 0.9): Switches at 90% of sampling (e.g., step 3.6 out of 4)
+### 双专家采样
+1. **高噪声模型**（步 0 → boundary）：生成粗粒度运动与结构
+2. **低噪声模型**（步 boundary → num_steps）：细化细节与画质
+3. **Boundary**（默认 0.9）：在采样的 90% 处切换（例如 4 步中的第 3.6 步）
 
-### Memory Management
+### 显存管理
 
-**ComfyUI Integration:**
-- VAE wrapped with ComfyUI-compatible device management
-- Automatic loading/offloading integrated with ComfyUI's model management system
-- Calls `comfy.model_management.unload_all_models()` before VAE encoding
-- VAE automatically moves to GPU for encoding/decoding, then returns to CPU
+**ComfyUI 集成**：
+- VAE 使用与 ComfyUI 兼容的设备管理封装
+- 自动加载/卸载与 ComfyUI 模型管理系统集成
+- VAE 编码前会调用 `comfy.model_management.unload_all_models()`
+- VAE 在编解码时自动移至 GPU，完成后回到 CPU
 
-**Manual Management:**
-- Diffusion models start on CPU
-- Only one diffusion model on GPU at a time during sampling
-- Automatic offloading after each sampling stage
-- Text embeddings kept on CPU until needed for conditioning
+**手动管理**：
+- 扩散模型初始在 CPU
+- 采样时同一时刻仅一个扩散模型在 GPU
+- 每个采样阶段结束后自动卸载
+- 文本嵌入在需要用于 conditioning 前保持在 CPU
 
-## Troubleshooting
+## 故障排除
 
-**"ModuleNotFoundError"**: Restart ComfyUI after installation
+**「ModuleNotFoundError」**：安装后重启 ComfyUI
 
-**"Model not found"**: Verify model files are in correct ComfyUI directories
+**「Model not found」**：确认模型文件在正确的 ComfyUI 目录中
 
-**CUDA OOM**: Reduce resolution or frame count
+**CUDA OOM**：降低分辨率或帧数
 
-**Slow performance**: Check that `attention_type` is "sla" (not "original")
+**速度慢**：确认 `attention_type` 为 `"sla"`（而非 `"original"`）
 
-**"TurboDiffusionI2VSampler" missing**: Ensure all vendored files were copied (turbodiffusion_vendor/)
+**「TurboDiffusionI2VSampler」缺失**：确认所有 vendored 文件已复制（turbodiffusion_vendor/）
 
-## Notes on Acceleration Modes
+## 加速模式说明
 
-Based on testing on my system (Windows + ComfyUI + NVIDIA GPU), only the following configuration works reliably:
+在本机（Windows + ComfyUI + NVIDIA GPU）测试中，仅以下配置稳定可用：
 
-- **Acceleration**: `sla`
-- **Execution mode**: `layerwise_gpu`
+- **加速**：`sla`
+- **执行模式**：`layerwise_gpu`
 
-Other acceleration options (`original`, `sagesla`) and other execution modes may fail to load or raise runtime errors on my setup.  
-This appears to be related to environment-specific factors (CUDA / PyTorch / driver / VRAM behavior).
+其他加速选项（`original`、`sagesla`）及其他执行模式在本环境中可能无法加载或出现运行时错误。  
+这与环境相关因素（CUDA / PyTorch / 驱动 / 显存行为）有关。
 
-Some users may be able to use other modes depending on their hardware and software environment, but on my system only **`sla + layerwise_gpu`** is stable and usable.
+根据硬件与软件环境，部分用户可能可使用其他模式；在本机仅 **`sla + layerwise_gpu`** 稳定可用。
 
-
-## Credits
+## 致谢
 
 - [TurboDiffusion](https://github.com/thu-ml/TurboDiffusion) by THU-ML
 - [ComfyUI](https://github.com/comfyanonymous/ComfyUI) by comfyanonymous
 
-## License
+## 许可证
 
-Apache 2.0 (same as TurboDiffusion)
+Apache 2.0（与 TurboDiffusion 相同）

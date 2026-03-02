@@ -507,6 +507,127 @@ class MLPProj(torch.nn.Module):
         return clip_extra_context_tokens
 
 
+# ========== Turbo Audio Injection for Lip-Sync ==========
+# 参考 Wan AudioInjector_WAN 设计，外挂式 audio_cross_attn 实现
+# 不修改 block 内部结构，避免影响 W8A8 和 replace_linear_norm
+
+class TurboAudioInjector(nn.Module):
+    """
+    Turbo 音频注入器：外挂式 audio_cross_attn 实现。
+
+    与 Wan AudioInjector_WAN 设计一致：
+    - 不修改 block 内部结构
+    - 在 model forward 的 block 循环后调用
+    - 独立于 model.blocks，不受 replace_linear_norm 影响
+
+    Args:
+        dim: 模型维度 (默认 2048)
+        num_heads: attention heads 数量 (默认 16)
+        inject_layers: 要注入 audio cross-attn 的层索引列表
+                      默认参考 Wan: [0, 4, 8, 12, 16, 20, 24, 27]
+        audio_emb_dim: audio embedding 维度 (默认 1536，与 Wan AudioProjModel 对齐)
+        eps: LayerNorm epsilon
+    """
+
+    def __init__(
+        self,
+        dim: int = 2048,
+        num_heads: int = 16,
+        inject_layers: list = None,
+        audio_emb_dim: int = 1536,
+        eps: float = 1e-6,
+    ):
+        super().__init__()
+
+        if inject_layers is None:
+            # 参考 Wan 的默认注入层
+            inject_layers = [0, 4, 8, 12, 16, 20, 24, 27]
+
+        self.inject_layers = set(inject_layers)
+        self.dim = dim
+        self.num_heads = num_heads
+        self.audio_emb_dim = audio_emb_dim
+        self.eps = eps
+
+        # 为每个注入层创建独立的 cross-attn 模块
+        self.injected_block_id = {}
+        audio_injector_id = 0
+        for inject_id in inject_layers:
+            self.injected_block_id[inject_id] = audio_injector_id
+            audio_injector_id += 1
+
+        # 创建注入器模块
+        self.injector = nn.ModuleDict({
+            str(block_id): self._create_injector_block(dim, num_heads, audio_emb_dim, eps)
+            for block_id in inject_layers
+        })
+
+    def _create_injector_block(self, dim, num_heads, audio_emb_dim, eps):
+        """为单个注入层创建 cross-attn + norm 模块"""
+        return nn.ModuleDict({
+            'norm': WanLayerNorm(dim, eps, elementwise_affine=True),
+            'cross_attn': self._create_audio_cross_attn(dim, num_heads, audio_emb_dim, eps),
+        })
+
+    def _create_audio_cross_attn(self, dim, num_heads, audio_emb_dim, eps):
+        """
+        创建支持 kv_dim 的 cross-attention。
+
+        关键：k/v projection 输入维度 = audio_emb_dim (1536)
+        而 q projection 输入维度 = dim (2048)
+        """
+        cross_attn = WanCrossAttention(dim, num_heads, qk_norm=True, eps=eps)
+
+        # 修改 k/v projection 以支持 audio_emb_dim
+        cross_attn.k = nn.Linear(audio_emb_dim, dim)
+        cross_attn.v = nn.Linear(audio_emb_dim, dim)
+
+        return cross_attn
+
+    def init_weights(self):
+        """初始化所有 cross-attn 模块"""
+        for block_id in self.inject_layers:
+            injector = self.injector[str(block_id)]
+            cross_attn = injector['cross_attn']
+            std = 1.0 / math.sqrt(self.dim)
+            nn.init.trunc_normal_(cross_attn.k.weight, std=std)
+            nn.init.trunc_normal_(cross_attn.v.weight, std=std)
+            nn.init.trunc_normal_(cross_attn.q.weight, std=std)
+            nn.init.trunc_normal_(cross_attn.o.weight, std=std)
+            if cross_attn.k.bias is not None:
+                cross_attn.k.bias.data.zero_()
+            if cross_attn.v.bias is not None:
+                cross_attn.v.bias.data.zero_()
+            if cross_attn.q.bias is not None:
+                cross_attn.q.bias.data.zero_()
+            if cross_attn.o.bias is not None:
+                cross_attn.o.bias.data.zero_()
+            injector['norm'].reset_parameters()
+
+    def forward(self, x: torch.Tensor, block_id: int, audio_emb: torch.Tensor) -> torch.Tensor:
+        """
+        在指定 block 后注入 audio cross-attn。
+
+        Args:
+            x: [B, L, D] 当前 block 输出
+            block_id: 当前 block 索引
+            audio_emb: [B, T*16, 1536] audio embedding
+
+        Returns:
+            [B, L, D] 注入后的特征
+        """
+        if block_id not in self.inject_layers:
+            return x
+
+        injector = self.injector[str(block_id)]
+
+        # audio cross-attn: residual connection
+        residual = injector['cross_attn'](injector['norm'](x), audio_emb, None)
+        x = x + residual
+
+        return x
+
+
 class WanModel(nn.Module):
     r"""
     Wan diffusion backbone supporting both text-to-video and image-to-video.
@@ -529,6 +650,7 @@ class WanModel(nn.Module):
         cross_attn_norm=True,
         eps=1e-6,
         sac_config: SACConfig = SACConfig(),
+        audio_inject_layers=None,
     ):
         r"""
         Initialize the diffusion model backbone.
@@ -562,6 +684,9 @@ class WanModel(nn.Module):
                 Enable cross-attention normalization
             eps (`float`, *optional*, defaults to 1e-6):
                 Epsilon value for normalization layers
+            audio_inject_layers (`list`, *optional*, defaults to None):
+                List of layer indices to inject audio cross-attention for lip-sync.
+                If None, audio injection is disabled. Default: [0, 4, 8, 12, 16, 20, 24, 27]
         """
 
         super().__init__()
@@ -601,6 +726,18 @@ class WanModel(nn.Module):
         # head
         self.head = Head(dim, out_dim, patch_size, eps)
 
+        # audio injector (optional, for lip-sync)
+        if audio_inject_layers is not None:
+            self.audio_injector = TurboAudioInjector(
+                dim=dim,
+                num_heads=num_heads,
+                inject_layers=audio_inject_layers,
+                audio_emb_dim=1536,
+                eps=eps,
+            )
+        else:
+            self.audio_injector = None
+
         # buffers (don't use register_buffer otherwise dtype will be changed in to())
         assert (dim % num_heads) == 0 and (dim // num_heads) % 2 == 0
 
@@ -619,6 +756,7 @@ class WanModel(nn.Module):
         timesteps_B_T,
         crossattn_emb,
         y_B_C_T_H_W=None,
+        audio_emb=None,
         **kwargs,
     ):
         r"""
@@ -633,6 +771,9 @@ class WanModel(nn.Module):
                 List of text embeddings each with shape [L, C]
             y_B_C_T_H_W (Tensor, *optional*):
                 Conditional video inputs for image-to-video mode, shape [B, C_in, T, H, W]
+            audio_emb (Tensor, *optional*):
+                Audio embeddings for lip-sync, shape [B, T*16, 1536]
+                Only used if audio_injector is enabled
 
         Returns:
             Tensor:
@@ -641,6 +782,8 @@ class WanModel(nn.Module):
 
         assert timesteps_B_T.shape[1] == 1
         t_B = timesteps_B_T[:, 0]
+        # 安全地提取 audio_emb（如果从 kwargs 传入）
+        audio_emb = kwargs.pop("audio_emb", audio_emb)
         del kwargs
         if self.model_type == "i2v":
             assert y_B_C_T_H_W is not None
@@ -690,6 +833,9 @@ class WanModel(nn.Module):
 
         for block_idx, block in enumerate(self.blocks):
             x_B_L_D = block(x_B_L_D, **kwargs)
+            # audio injection (在 block 后，外挂式)
+            if self.audio_injector is not None and audio_emb is not None:
+                x_B_L_D = self.audio_injector(x_B_L_D, block_idx, audio_emb)
 
         # head
         x_B_L_D = self.head(x_B_L_D, e_B_D)
