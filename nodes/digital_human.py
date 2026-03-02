@@ -8,11 +8,25 @@ from typing import Any, Optional
 
 import torch
 
-from ..utils.audio_conditioning import (
-    build_audio_emb_for_condition,
-    get_condition_with_audio,
-    TurboAudioProj,
-)
+# 绝对导入：utils 必须作为 Comfyui_turbodiffusion.utils 可用
+try:
+    from Comfyui_turbodiffusion.utils.audio_conditioning import (
+        build_audio_emb_for_condition,
+        get_condition_with_audio,
+        TurboAudioProj,
+    )
+except ImportError:
+    # ComfyUI 加载时 __name__ 可能不是 "Comfyui_turbodiffusion"
+    import sys
+    import os
+    _pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _pkg_dir not in sys.path:
+        sys.path.insert(0, _pkg_dir)
+    from utils.audio_conditioning import (
+        build_audio_emb_for_condition,
+        get_condition_with_audio,
+        TurboAudioProj,
+    )
 
 
 # §5 节点 I/O：可选 multitalk_embeds / audio_features

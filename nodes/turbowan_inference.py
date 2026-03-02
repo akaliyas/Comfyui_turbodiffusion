@@ -15,17 +15,37 @@ from typing import Tuple
 import comfy.model_management
 
 # Import timing utilities
-from ..utils.timing import TimedLogger
+try:
+    from Comfyui_turbodiffusion.utils.timing import TimedLogger
+except ImportError:
+    import sys
+    import os
+    _pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _pkg_dir not in sys.path:
+        sys.path.insert(0, _pkg_dir)
+    from utils.timing import TimedLogger
 
 # Import from vendored TurboDiffusion code
 try:
-    from ..turbodiffusion_vendor.rcm.datasets.utils import VIDEO_RES_SIZE_INFO
-    from ..turbodiffusion_vendor.rcm.tokenizers.wan2pt1 import Wan2pt1VAEInterface
-    from ..turbodiffusion_vendor.rcm.cm_sampler import rcm_sampler
+    from Comfyui_turbodiffusion.turbodiffusion_vendor.rcm.datasets.utils import VIDEO_RES_SIZE_INFO
+    from Comfyui_turbodiffusion.turbodiffusion_vendor.rcm.tokenizers.wan2pt1 import Wan2pt1VAEInterface
+    from Comfyui_turbodiffusion.turbodiffusion_vendor.rcm.cm_sampler import rcm_sampler
     TURBODIFFUSION_AVAILABLE = True
-except ImportError as e:
-    TURBODIFFUSION_AVAILABLE = False
-    print(f"ERROR: Could not import TurboDiffusion modules: {e}")
+except ImportError:
+    # Fallback for ComfyUI loading
+    try:
+        import sys
+        import os
+        _pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _pkg_dir not in sys.path:
+            sys.path.insert(0, _pkg_dir)
+        from turbodiffusion_vendor.rcm.datasets.utils import VIDEO_RES_SIZE_INFO
+        from turbodiffusion_vendor.rcm.tokenizers.wan2pt1 import Wan2pt1VAEInterface
+        from turbodiffusion_vendor.rcm.cm_sampler import rcm_sampler
+        TURBODIFFUSION_AVAILABLE = True
+    except ImportError as e:
+        TURBODIFFUSION_AVAILABLE = False
+        print(f"ERROR: Could not import TurboDiffusion modules: {e}")
 
 
 class TurboDiffusionI2VSampler:
@@ -336,14 +356,26 @@ class TurboDiffusionI2VSampler:
 
             # Import audio processing utilities
             try:
-                from ..utils.audio_conditioning import (
+                from Comfyui_turbodiffusion.utils.audio_conditioning import (
                     align_audio_to_video_frames,
                     get_audio_embed_bucket_fps_turbo,
                 )
-                from ..utils.audio_conditioning import TurboAudioProj
+                from Comfyui_turbodiffusion.utils.audio_conditioning import TurboAudioProj
             except ImportError:
-                logger.log("Warning: audio_conditioning utilities not available, skipping audio processing")
-                multitalk_embeds = None
+                try:
+                    import sys
+                    import os
+                    _pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                    if _pkg_dir not in sys.path:
+                        sys.path.insert(0, _pkg_dir)
+                    from utils.audio_conditioning import (
+                        align_audio_to_video_frames,
+                        get_audio_embed_bucket_fps_turbo,
+                    )
+                    from utils.audio_conditioning import TurboAudioProj
+                except ImportError:
+                    logger.log("Warning: audio_conditioning utilities not available, skipping audio processing")
+                    multitalk_embeds = None
 
         if multitalk_embeds is not None:
             # Extract raw embeds: 与 audio_conditioning.build_audio_emb_for_condition 键一致

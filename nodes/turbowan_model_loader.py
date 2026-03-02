@@ -15,24 +15,43 @@ from pathlib import Path
 
 # Import from vendored TurboDiffusion code (no external dependency needed!)
 try:
-    # First import the vendor package which adds itself to sys.path
-    from ..turbodiffusion_vendor.inference.modify_model import (
-    select_model, replace_attention, replace_linear_norm
-)
+    from Comfyui_turbodiffusion.turbodiffusion_vendor.inference.modify_model import (
+        select_model, replace_attention, replace_linear_norm
+    )
     TURBODIFFUSION_AVAILABLE = True
-except ImportError as e:
-    TURBODIFFUSION_AVAILABLE = False
-    print("\n" + "="*60)
-    print("ERROR: Could not import vendored TurboDiffusion code!")
-    print("="*60)
-    print(f"Import error: {e}")
-    print("\nThis should not happen as TurboDiffusion code is vendored in the package.")
-    print("Please report this issue at: https://github.com/anveshane/Comfyui_turbodiffusion/issues")
-    print("="*60 + "\n")
+except ImportError:
+    try:
+        import sys
+        import os
+        _pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _pkg_dir not in sys.path:
+            sys.path.insert(0, _pkg_dir)
+        from turbodiffusion_vendor.inference.modify_model import (
+            select_model, replace_attention, replace_linear_norm
+        )
+        TURBODIFFUSION_AVAILABLE = True
+    except ImportError as e:
+        TURBODIFFUSION_AVAILABLE = False
+        print("\n" + "="*60)
+        print("ERROR: Could not import vendored TurboDiffusion code!")
+        print("="*60)
+        print(f"Import error: {e}")
+        print("\nThis should not happen as TurboDiffusion code is vendored in the package.")
+        print("Please report this issue at: https://github.com/akaliyas/Comfyui_turbodiffusion/issues")
+        print("="*60 + "\n")
 
 # Import lazy loader
-from ..utils.lazy_loader import LazyModelLoader
-from ..utils.timing import TimedLogger
+try:
+    from Comfyui_turbodiffusion.utils.lazy_loader import LazyModelLoader
+    from Comfyui_turbodiffusion.utils.timing import TimedLogger
+except ImportError:
+    import sys
+    import os
+    _pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _pkg_dir not in sys.path:
+        sys.path.insert(0, _pkg_dir)
+    from utils.lazy_loader import LazyModelLoader
+    from utils.timing import TimedLogger
 
 
 class TurboWanModelLoader:
